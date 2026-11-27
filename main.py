@@ -69,7 +69,6 @@ class TitanV18_LuxuryPanicHunterPro:
         try:
             with self._connect_db() as conn:
                 with conn.cursor() as cur:
-                    # 1. ลบออเดอร์ลูปซ้อนความเร็วสูง (< 5 วินาที)
                     query_loop_bug = """
                         DELETE FROM trade_history 
                         WHERE id IN (
@@ -87,7 +86,6 @@ class TitanV18_LuxuryPanicHunterPro:
                     cur.execute(query_loop_bug)
                     removed_loops = cur.rowcount
 
-                    # 2. จัดการสอยแถวขยะ Ghost Manual Sell ที่คำนวณติดลบเพี้ยนๆ ออกไปจากระบบสรุปผล (แก้ไขให้ครอบคลุมค่าติดลบทั้งหมด)
                     query_ghost_manual = """
                         DELETE FROM trade_history 
                         WHERE source = 'MANUAL' 
@@ -166,7 +164,56 @@ class TitanV18_LuxuryPanicHunterPro:
         except Exception as e:
             print(f"Load State Error: {e}")
 
+    def get_server_time(self):
+        try:
+            res = requests.get("https://api.bitkub.com/api/v3/servertime", timeout=10)
+            if res.status_code == 200:
+                return str(res.text.strip())
+        except Exception as e:
+            print(f"Error fetching servertime: {e}")
+        return str(int(time.time() * 1000))
+
+    def get_wallet_balances_v4(self):
+        """ดึงยอดเงินในกระเป๋าผ่าน Bitkub REST API V4 (GET /api/v4/wallet/balances)"""
+        path = "/api/v4/wallet/balances"
+        query_string = "segment=funding"
+        full_url = f"https://api.bitkub.com{path}?{query_string}"
+        
+        for attempt in range(3):
+            try:
+                ts = self.get_server_time()
+                sig_string = f"{ts}GET{path}?{query_string}"
+                sig = hmac.new(self.api_secret.encode('utf-8'), sig_string.encode('utf-8'), hashlib.sha256).hexdigest()
+                
+                headers = {
+                    'Accept': 'application/json',
+                    'Content-Type': 'application/json',
+                    'X-BTK-APIKEY': self.api_key,
+                    'X-BTK-TIMESTAMP': ts,
+                    'X-BTK-SIGN': sig
+                }
+                
+                res = requests.get(full_url, headers=headers, timeout=30)
+                if res.status_code == 200:
+                    res_data = res.json()
+                    if str(res_data.get('code')) == '0' and isinstance(res_data.get('data'), list):
+                        balances = {'THB': 0.0, self.coin_sym: 0.0}
+                        for item in res_data['data']:
+                            curr = item.get('currency')
+                            if curr in balances:
+                                balances[curr] = float(item.get('available', 0)) + float(item.get('reserved', 0))
+                        return balances
+                    else:
+                        print(f"V4 Wallet API Error format: {res_data}")
+                else:
+                    print(f"V4 Wallet API HTTP {res.status_code}: {res.text}")
+            except Exception as e:
+                print(f"V4 Wallet API Exception attempt {attempt+1}: {e}")
+            time.sleep(1)
+        return None
+
     def bt_auth(self, method, path, payload=None, retries=3):
+        """สำหรับ Endpoint ฝั่งเทรด/มาร์เก็ต (V3 เดิมที่ยังใช้งานได้)"""
         method = method.upper()
         for i in range(retries):
             try:
@@ -204,29 +251,18 @@ class TitanV18_LuxuryPanicHunterPro:
         if current_price <= 0 or self.is_trading:
             return
 
-        # 🔥 แก้ไขบัค "ซื้อแล้วบอกขายเลย": ข้ามการตรวจเช็ก Manual 180 วินาทีแรกหลังบอทเพิ่งซื้อ เพื่อรอ API Balance อัปเดตให้ตรง
         if time.time() - self.last_buy_ts < 180:
             return
 
         db_units = sum(s['units'] for s in self.slots.values() if s['status'] == 'MATCHED')
 
-        # --- [1] ขา MANUAL SELL: ตรวจพบว่าเหรียญในกระเป๋าหายไป (ขายบนแอปมือถือ) ---
         if db_units > 0 and real_coin_balance < (db_units * 0.95):
             try:
                 time.sleep(10)
-                res_b = self.bt_auth("POST", "/api/v3/market/balances")
-                if res_b and 'result' in res_b:
-                    res_data = res_b['result']
-                    confirmed_balance = None
-                    if isinstance(res_data, list):
-                        coin_info = next((item for item in res_data if str(item.get('symbol', '')).upper() == self.coin_sym), None)
-                        if coin_info:
-                            confirmed_balance = float(coin_info.get('available', 0)) + float(coin_info.get('reserved', 0))
-                    elif isinstance(res_data, dict):
-                        coin_info = res_data.get(self.coin_sym, {})
-                        confirmed_balance = float(coin_info.get('available', 0)) + float(coin_info.get('reserved', 0)) if isinstance(coin_info, dict) else float(coin_info)
-
-                    if confirmed_balance is not None and confirmed_balance >= (db_units * 0.95):
+                wallets = self.get_wallet_balances_v4()
+                if wallets is not None:
+                    confirmed_balance = wallets.get(self.coin_sym, 0.0)
+                    if confirmed_balance >= (db_units * 0.95):
                         return
             except Exception as e:
                 print(f"Error during balance double-check: {e}")
@@ -240,7 +276,6 @@ class TitanV18_LuxuryPanicHunterPro:
                         if s['status'] == 'MATCHED' and s['price'] > 0:
                             cost = s['price'] * s['units']
                             total_cost_basis += cost
-                            # ✅ แก้สมการ Net PnL ให้ถูกต้อง: (มูลค่าที่ขายได้หลังหักค่าฟี) - (ทุนที่ซื้อรวมค่าฟี) ไม่ติดลบมั่วซั่วอีกต่อไป
                             net_pnl = (current_price * s['units'] * (1 - self.fee_rate)) - (s['price'] * s['units'] * (1 + self.fee_rate))
                             accum_pnl += net_pnl
                             cur.execute("""INSERT INTO trade_history (side, slot_id, price, units, net_pnl_thb, status, source) 
@@ -252,11 +287,8 @@ class TitanV18_LuxuryPanicHunterPro:
             self._send_trade_receipt("SELL (MANUAL)", "ALL", current_price, db_units, accum_pnl, total_cost_basis, "MANUAL")
             self._load_state()
 
-        # --- [2] ขา MANUAL BUY: ตรวจพบเหรียญเพิ่มเข้ามาในกระเป๋า (กดซื้อบนแอปมือถือ) ---
         elif real_coin_balance > (db_units * 1.05) and (real_coin_balance - db_units) * current_price >= 500:
             diff_units = self.floor_precision(real_coin_balance - db_units, self.precision)
-
-            # ✅ ค้นหาห้องว่างจริงอย่างอัจฉริยะ ไม้แรกลง Slot 1 ไม้สองลง Slot 2 ไม่เขียนข้อมูลทับกันเด็ดขาด
             target_slot = None
             if self.slots[1]['status'] == 'FREE':
                 target_slot = 1
@@ -269,7 +301,6 @@ class TitanV18_LuxuryPanicHunterPro:
                 try:
                     with self._connect_db() as conn:
                         with conn.cursor() as cur:
-                            # 🔒 ใช้ INSERT บริสุทธิ์แบบไม่มี ON CONFLICT สำหรับตรรกะแยก Slot ป้องกันการเขียนข้อมูลขี่ทับกันเอง
                             cur.execute("""INSERT INTO bot_state_v18 (slot_id, price, units, sl, max_p, order_id, open_ts, status, source) 
                                            VALUES (%s,%s,%s,%s,%s,'MANUAL_ORDER',%s,'MATCHED','MANUAL')""",
                                         (target_slot, current_price, diff_units, sl_val, current_price, open_time))
@@ -282,7 +313,6 @@ class TitanV18_LuxuryPanicHunterPro:
                     print(f"Manual buy registration error: {e}")
 
     def check_database_integrity(self):
-        """รายงานตรวจสอบความสมบูรณ์และโครงสร้างฐานข้อมูลป้องกันข้อมูลเสียหายค้างคา"""
         try:
             with self._connect_db() as conn:
                 with conn.cursor() as cur:
@@ -315,7 +345,6 @@ class TitanV18_LuxuryPanicHunterPro:
             return 0.0, 0.0
 
     def generate_periodic_report(self, period_name, days):
-        """รายงานสรุปภาพรวมกำไรขาดทุนสะสมตามระยะเวลาอย่างหรูหรา"""
         try:
             start_date = self.get_thai_now().replace(tzinfo=None) - timedelta(days=days)
             with self._connect_db() as conn:
@@ -340,7 +369,6 @@ class TitanV18_LuxuryPanicHunterPro:
             print(f"Periodic report error: {e}")
 
     def send_luxury_dashboard(self, dx, db_btc, btc_weekly_volume, thb, coin, mode="REPORT"):
-        """แดชบอร์ดหลักที่สวยงามและครบถ้วนสมบูรณ์แบบสูงสุด"""
         p = dx['p']
         rsi_val = dx['r14']
         equity = thb + (coin * p)
@@ -349,10 +377,9 @@ class TitanV18_LuxuryPanicHunterPro:
         last_pnl, today_pnl = self.get_pnl_stats()
         state_msg = "🚨 EXTREME PANIC (BUY ZONE)" if rsi_val <= self.buy_rsi_14 else ("🔥 PANIC SALE" if rsi_val <= self.rsi_buy_max else ("⚠️ OVERBOUGHT" if rsi_val >= 70 else "↔️ NEUTRAL SIDEWAY"))
         btc_avg_weekly = btc_weekly_volume / 7
-        msg = f"🏛️ <b>TITAN V.18.99: {mode}</b>\n📅 <code>{now}</code>\n---------------------------------\n📈 <b>MARKET ENGINE: {self.symbol}</b>\n💰 Price : <b>{p:,.4f} THB</b>\n📊 State : {state_msg}\n📈 Trend : {'🌕 BULLISH' if p > dx['ema'] else '🌑 BEARISH'}\n📉 RSI 14: {rsi_val:.2f} | RSI 200: {dx['r200']:.2f}\n🚫 Max Limit: [RSI Max Buy Set: {self.rsi_buy_max:.2f}]\n---------------------------------\n🛡️ <b>BTC-GUARD SAFETY NETWORK</b>\n📈 BTC Trend : {'🌕 BULLISH' if db_btc['p'] > db_btc['ema'] else '🌑 BEARISH'}\n💰 BTC Price : {db_btc['p']:,.0f} THB\n📊 BTC Vol 15m: {db_btc['vol']:,.2f}\n🏹 Buy Power : {db_btc['buy_power']:,.2f}\n📊 Avg Weekly (4h): {btc_avg_weekly:,.2f}\n---------------------------------\n💰 <b>DYNAMIC FINANCIAL METRICS</b>\n✨ Total Net Equity : <b>{equity:,.2f} THB</b>\n💵 Free Cash (THB) : {thb:,.2f}\n🪙 Position Value  : {(coin*p):,.2f}\n📈 Absolute Growth : <b>{growth:+.2f}%</b>\n---------------------------------\n🏆 <b>PERFORMANCE METRICS</b>\n💹 Last Trade PnL  : {last_pnl:+,.2f} THB\n💰 Today's Realized : <b>{today_pnl:+,.2f} THB</b>\n---------------------------------\n"
+        msg = f"🏛️ <b>TITAN V.18.99: {mode}</b>\n📅 <code>{now}</code>\n---------------------------------\n📈 <b>MARKET ENGINE: {self.symbol}</b>\n💰 Price : <b>{p:,.4f} THB</b>\n📊 State : {state_msg}\n📈 Trend : {'🌕 BULLISH' if p > dx['ema'] else '🌑 BEARISH'}\n📉 RSI 14: {rsi_val:.2f} | RSI 200: {dx['r200']:.2f}\n🚫 Max Limit: [RSI Max Buy Set: {self.rsi_buy_max:.2f}]\n---------------------------------\n🛡️ <b>BTC-GUARD SAFETY NETWORK</b>\n📈 BTC Trend : {'🌕 BULLISH' if db_btc['p'] > db_btc['ema'] else '🌑 BEARISH'}\n💰 BTC Price : {db_btc['p']:,.0f} THB\n📊 BTC Vol 15m: {db_btc['vol']:,.2f}\n🏹 Buy Power : {db_btc['buy_power']:,.2f}\n📊 Avg Weekly (4h): {btc_avg_weekly:,.2f}\n---------------------------------\n💰 <b>DYNAMIC FINANCIAL METRICS</b>\n✨ Total Net Equity : <b>{equity:,.2f} THB</b>\n💵 Free Cash (THB) : {thb:,.2f}\n🪙 Position Value  : {(coin*p):,.2f}\n📈 Absolute Growth : <b>{growth:+.2f}%</b>\n---------------------------------\n🏆 <b>PERFORMANCE METRICS</b>\n💹 Last Trade PnL  : {last_pnl:+,.2f} THB\n💰 Today's Realized : {today_pnl:+,.2f} THB\n---------------------------------\n"
         for i, s in self.slots.items():
             if s['status'] == 'MATCHED':
-                # ✅ คืนค่าสูตรคำนวณเปอร์เซ็นต์กำไรสุทธิหักค่าธรรมเนียมจริงลงหน้าแดชบอร์ด ให้ตัวเลขสวยงามและตรงความจริง
                 profit_pct = ((p * (1 - self.fee_rate)) / (s['price'] * (1 + self.fee_rate)) - 1) * 100 if s['price'] > 0 else 0.0
                 msg += f"🟢 <b>SLOT {i}: {s['units']:.4f} {self.coin_sym} ({profit_pct:+.2f}%) [{s['source']}]</b>\n🎯 Max Peak: {s['max_p']:,.4f} | 🛡️ Trailing SL: {s['sl']:,.4f}\n\n"
             else:
@@ -375,8 +402,8 @@ class TitanV18_LuxuryPanicHunterPro:
         try:
             if side == "buy":
                 try:
-                    res_w = self.bt_auth("POST", "/api/v3/market/wallet")
-                    real_thb = float(res_w['result'].get('THB', 0)) if (res_w and 'result' in res_w) else 0.0
+                    wallets = self.get_wallet_balances_v4()
+                    real_thb = wallets.get('THB', 0.0) if wallets else amt_val
                 except:
                     real_thb = amt_val
                 safe_buy_amt = min(float(amt_val), real_thb * 0.98)
@@ -437,7 +464,6 @@ class TitanV18_LuxuryPanicHunterPro:
                             if side == 'buy':
                                 actual_units = real_u * (1 - self.fee_rate)
                                 sl_val = round(real_p * (1 - self.trail_dist / 100), 4)
-                                # 🔒 ส่วนการออกไม้ของ BOT อัตโนมัติเท่านั้นที่จะใช้ ON CONFLICT เพื่อควบคุมสถานะไม่ให้ Unique Violation ค้างคา
                                 cur.execute("""INSERT INTO bot_state_v18 (slot_id, price, units, sl, max_p, order_id, open_ts, status, source) 
                                                VALUES (%s, %s, %s, %s, %s, %s, %s, 'MATCHED', %s) 
                                                ON CONFLICT (slot_id) DO UPDATE SET price=EXCLUDED.price, units=EXCLUDED.units, sl=EXCLUDED.sl, max_p=EXCLUDED.max_p, order_id=EXCLUDED.order_id, open_ts=EXCLUDED.open_ts, status=EXCLUDED.status, source=EXCLUDED.source""",
@@ -450,7 +476,6 @@ class TitanV18_LuxuryPanicHunterPro:
                             elif side == 'sell':
                                 s = self.slots[slot_id]
                                 cost_basis = s['price'] * s['units']
-                                # ✅ แก้ไขสมการ PnL สรุปผลลัพธ์การขายอัตโนมัติให้เที่ยงตรง ไม่แกว่งเพี้ยน
                                 net_pnl = (real_p * real_u * (1 - self.fee_rate)) - (s['price'] * s['units'] * (1 + self.fee_rate))
                                 self.record_history('SELL', slot_id, real_p, real_u, net_pnl, 'PROFIT' if net_pnl > 0 else 'LOSS', source)
                                 cur.execute("DELETE FROM bot_state_v18 WHERE slot_id = %s", (slot_id,))
@@ -485,13 +510,15 @@ class TitanV18_LuxuryPanicHunterPro:
         last_month_check = time.time()
         while True:
             try:
-                res_w = self.bt_auth("POST", "/api/v3/market/wallet")
-                if not res_w or 'result' not in res_w:
-                    print(f"⚠️ Wallet API failed or invalid response: {res_w}")
+                wallets = self.get_wallet_balances_v4()
+                if wallets is None:
+                    print("⚠️ V4 Wallet API failed, retrying in loop...")
                     time.sleep(15)
                     continue
-                thb = float(res_w['result'].get('THB', 0))
-                coin = float(res_w['result'].get(self.coin_sym, 0))
+                
+                thb = wallets.get('THB', 0.0)
+                coin = wallets.get(self.coin_sym, 0.0)
+                
                 dx = self.get_indicator(self.symbol)
                 db_btc = self.get_indicator("BTC_THB")
                 btc_weekly_volume = self._get_btc_weekly_volume_cached()
@@ -540,7 +567,6 @@ class TitanV18_LuxuryPanicHunterPro:
                             total_equity = thb + (coin * dx['p'])
                             buy_amount = min(int(total_equity * 0.24), int(self.max_capital_limit))
                             if buy_amount >= 500 and thb >= buy_amount:
-                                # 🔥 แก้ไขบัค "ไปรวมสล็อต 1": บังคับเช็กสถานะ FREE ให้ชัวร์ก่อนยิงคำสั่ง
                                 target_slot = None
                                 if self.slots[1]['status'] == 'FREE':
                                     target_slot = 1
