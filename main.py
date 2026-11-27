@@ -10,6 +10,7 @@ import psycopg2
 import urllib.parse
 from datetime import datetime, timedelta, timezone
 
+
 class TitanV18_LuxuryPanicHunterPro:
     def __init__(self):
         # --- [1] API & SYSTEM CONFIG ---
@@ -24,17 +25,22 @@ class TitanV18_LuxuryPanicHunterPro:
         self.initial_equity = float(os.getenv("INITIAL_EQUITY", 2200.0))
         self.buy_rsi_14 = float(os.getenv("BUY_RSI_14", 28.0))
         self.buy_rsi_200 = float(os.getenv("BUY_RSI_200", 48.0))
-        self.rsi_buy_max = float(os.getenv("RSI_BUY_MAX", 35.0)) 
+        self.rsi_buy_max = float(os.getenv("RSI_BUY_MAX", 35.0))
+        self.btc_buy_power = float(os.getenv("BTC_BUY_POWER", 0.10))
         self.lock_profit_pct = float(os.getenv("LOCK_PROFIT_PCT", 1.5))
         self.trail_dist = float(os.getenv("TRAILING_DIST", 1.5))
         self.max_capital_limit = float(os.getenv("MAX_CAPITAL_LIMIT", 1000000.0))
-        self.fee_rate = 0.0025 
+        self.fee_rate = float(os.getenv("FEE_RATE", 0.0025))
 
         # ตัวแปรหน่วงเวลาป้องกันการซื้อซ้อน (Cooldown 5 นาที)
         self.last_buy_ts = 0
 
         # ตัวแปรระบบ Interlock ป้องกันฟังก์ชันตรวจสอบการซื้อมือทำงานตัดหน้าขณะบอทกำลังยิงออเดอร์
         self.is_trading = False
+
+        # แคชวอลลุ่มรายสัปดาห์ของ BTC ลดการยิง API ถี่เกินไปในทุกๆ รอบ
+        self._cached_btc_weekly_vol = 7000000.0
+        self._last_btc_weekly_ts = 0.0
 
         self.slots = {
             1: {"status": "FREE", "price": 0.0, "units": 0.0, "sl": 0.0, "max_p": 0.0, "source": "BOT"},
@@ -55,10 +61,13 @@ class TitanV18_LuxuryPanicHunterPro:
         self._load_state()
         self.notify("🏛️ <b>TITAN V.18.99 PRO: SYSTEM RESET SUCCESS</b>\n<i>Status: Database Cleansed, Core Logic Fully Audited & Ready.</i>")
 
+    def _connect_db(self):
+        return psycopg2.connect(self.db_url, connect_timeout=10)
+
     def _purge_specific_buggy_rows(self):
         """ลบแถวขยะรวนที่เกิดจาก API Delay ในอดีต ป้องกันประวัติและรายงานแดชบอร์ดเพี้ยน"""
         try:
-            with psycopg2.connect(self.db_url) as conn:
+            with self._connect_db() as conn:
                 with conn.cursor() as cur:
                     # 1. ลบออเดอร์ลูปซ้อนความเร็วสูง (< 5 วินาที)
                     query_loop_bug = """
@@ -124,7 +133,7 @@ class TitanV18_LuxuryPanicHunterPro:
 
     def _init_db(self):
         try:
-            with psycopg2.connect(self.db_url) as conn:
+            with self._connect_db() as conn:
                 with conn.cursor() as cur:
                     cur.execute("""CREATE TABLE IF NOT EXISTS bot_state_v18 (
                         slot_id INT PRIMARY KEY, price FLOAT, units FLOAT, sl FLOAT, 
@@ -145,13 +154,13 @@ class TitanV18_LuxuryPanicHunterPro:
                 1: {"status": "FREE", "price": 0.0, "units": 0.0, "sl": 0.0, "max_p": 0.0, "source": "BOT"},
                 2: {"status": "FREE", "price": 0.0, "units": 0.0, "sl": 0.0, "max_p": 0.0, "source": "BOT"}
             }
-            with psycopg2.connect(self.db_url) as conn:
+            with self._connect_db() as conn:
                 with conn.cursor() as cur:
                     cur.execute("SELECT slot_id, price, units, sl, max_p, status, source FROM bot_state_v18")
                     rows = cur.fetchall()
                     for r in rows:
                         self.slots[r[0]] = {
-                            "status": r[5], "price": r[1], "units": r[2], 
+                            "status": r[5], "price": r[1], "units": r[2],
                             "sl": r[3], "max_p": r[4], "source": r[6]
                         }
         except Exception as e:
@@ -174,13 +183,21 @@ class TitanV18_LuxuryPanicHunterPro:
                     url = f"https://api.bitkub.com{path}"
 
                 sig = hmac.new(self.api_secret.encode('utf-8'), sig_string.encode('utf-8'), hashlib.sha256).hexdigest()
-                headers = {'Accept': 'application/json', 'Content-Type': 'application/json', 'X-BTK-APIKEY': self.api_key, 'X-BTK-TIMESTAMP': ts, 'X-BTK-SIGN': sig}
-                if method == "GET": res = requests.request("GET", url, headers=headers, timeout=30)
-                else: res = requests.request(method, url, headers=headers, data=payload_json, timeout=30)
+                headers = {
+                    'Accept': 'application/json',
+                    'Content-Type': 'application/json',
+                    'X-BTK-APIKEY': self.api_key,
+                    'X-BTK-TIMESTAMP': ts,
+                    'X-BTK-SIGN': sig
+                }
+                if method == "GET":
+                    res = requests.request("GET", url, headers=headers, timeout=30)
+                else:
+                    res = requests.request(method, url, headers=headers, data=payload_json, timeout=30)
                 return res.json()
             except Exception as e:
                 print(f"API Connection Retry {i+1}: {e}")
-                time.sleep(1)
+                time.sleep(2)
         return None
 
     def sync_manual_trade(self, real_coin_balance, current_price):
@@ -194,16 +211,17 @@ class TitanV18_LuxuryPanicHunterPro:
         db_units = sum(s['units'] for s in self.slots.values() if s['status'] == 'MATCHED')
 
         # --- [1] ขา MANUAL SELL: ตรวจพบว่าเหรียญในกระเป๋าหายไป (ขายบนแอปมือถือ) ---
-        if db_units > 0 and real_coin_balance < (db_units * 0.95): 
+        if db_units > 0 and real_coin_balance < (db_units * 0.95):
             try:
-                time.sleep(10)  
+                time.sleep(10)
                 res_b = self.bt_auth("POST", "/api/v3/market/balances")
                 if res_b and 'result' in res_b:
                     res_data = res_b['result']
                     confirmed_balance = None
                     if isinstance(res_data, list):
                         coin_info = next((item for item in res_data if str(item.get('symbol', '')).upper() == self.coin_sym), None)
-                        if coin_info: confirmed_balance = float(coin_info.get('available', 0)) + float(coin_info.get('reserved', 0))
+                        if coin_info:
+                            confirmed_balance = float(coin_info.get('available', 0)) + float(coin_info.get('reserved', 0))
                     elif isinstance(res_data, dict):
                         coin_info = res_data.get(self.coin_sym, {})
                         confirmed_balance = float(coin_info.get('available', 0)) + float(coin_info.get('reserved', 0)) if isinstance(coin_info, dict) else float(coin_info)
@@ -212,11 +230,11 @@ class TitanV18_LuxuryPanicHunterPro:
                         return
             except Exception as e:
                 print(f"Error during balance double-check: {e}")
-                return 
+                return
 
             total_cost_basis = 0
             accum_pnl = 0
-            with psycopg2.connect(self.db_url) as conn:
+            with self._connect_db() as conn:
                 with conn.cursor() as cur:
                     for i, s in list(self.slots.items()):
                         if s['status'] == 'MATCHED' and s['price'] > 0:
@@ -226,8 +244,8 @@ class TitanV18_LuxuryPanicHunterPro:
                             net_pnl = (current_price * s['units'] * (1 - self.fee_rate)) - (s['price'] * s['units'] * (1 + self.fee_rate))
                             accum_pnl += net_pnl
                             cur.execute("""INSERT INTO trade_history (side, slot_id, price, units, net_pnl_thb, status, source) 
-                                           VALUES ('SELL', %s, %s, %s, %s, %s, 'MANUAL')""", 
-                                           (i, current_price, s['units'], net_pnl, 'PROFIT' if net_pnl > 0 else 'LOSS'))
+                                           VALUES ('SELL', %s, %s, %s, %s, %s, 'MANUAL')""",
+                                        (i, current_price, s['units'], net_pnl, 'PROFIT' if net_pnl > 0 else 'LOSS'))
                     cur.execute("DELETE FROM bot_state_v18")
                     conn.commit()
 
@@ -249,11 +267,11 @@ class TitanV18_LuxuryPanicHunterPro:
                 sl_val = round(current_price * (1 - self.trail_dist / 100), 4)
                 open_time = int(time.time() * 1000)
                 try:
-                    with psycopg2.connect(self.db_url) as conn:
+                    with self._connect_db() as conn:
                         with conn.cursor() as cur:
                             # 🔒 ใช้ INSERT บริสุทธิ์แบบไม่มี ON CONFLICT สำหรับตรรกะแยก Slot ป้องกันการเขียนข้อมูลขี่ทับกันเอง
                             cur.execute("""INSERT INTO bot_state_v18 (slot_id, price, units, sl, max_p, order_id, open_ts, status, source) 
-                                           VALUES (%s,%s,%s,%s,%s,'MANUAL_ORDER',%s,'MATCHED','MANUAL')""", 
+                                           VALUES (%s,%s,%s,%s,%s,'MANUAL_ORDER',%s,'MATCHED','MANUAL')""",
                                         (target_slot, current_price, diff_units, sl_val, current_price, open_time))
                             cur.execute("""INSERT INTO trade_history (side, slot_id, price, units, net_pnl_thb, status, source) 
                                            VALUES ('BUY', %s, %s, %s, 0.0, 'OPENED', 'MANUAL')""", (target_slot, current_price, diff_units))
@@ -266,7 +284,7 @@ class TitanV18_LuxuryPanicHunterPro:
     def check_database_integrity(self):
         """รายงานตรวจสอบความสมบูรณ์และโครงสร้างฐานข้อมูลป้องกันข้อมูลเสียหายค้างคา"""
         try:
-            with psycopg2.connect(self.db_url) as conn:
+            with self._connect_db() as conn:
                 with conn.cursor() as cur:
                     cur.execute("SELECT COUNT(*) FROM bot_state_v18")
                     active_slots = cur.fetchone()[0]
@@ -282,7 +300,7 @@ class TitanV18_LuxuryPanicHunterPro:
 
     def get_pnl_stats(self):
         try:
-            with psycopg2.connect(self.db_url) as conn:
+            with self._connect_db() as conn:
                 with conn.cursor() as cur:
                     cur.execute("SELECT net_pnl_thb FROM trade_history WHERE side='SELL' ORDER BY ts DESC LIMIT 1")
                     last = cur.fetchone()
@@ -292,14 +310,15 @@ class TitanV18_LuxuryPanicHunterPro:
                     today_pnl = cur.fetchone()[0]
                     today_pnl = today_pnl if today_pnl else 0.0
             return last_pnl, today_pnl
-        except:
+        except Exception as e:
+            print(f"Get PnL Stats Error: {e}")
             return 0.0, 0.0
 
     def generate_periodic_report(self, period_name, days):
         """รายงานสรุปภาพรวมกำไรขาดทุนสะสมตามระยะเวลาอย่างหรูหรา"""
         try:
-            start_date = datetime.now() - timedelta(days=days)
-            with psycopg2.connect(self.db_url) as conn:
+            start_date = self.get_thai_now().replace(tzinfo=None) - timedelta(days=days)
+            with self._connect_db() as conn:
                 with conn.cursor() as cur:
                     cur.execute("SELECT side, net_pnl_thb, source FROM trade_history WHERE ts >= %s", (start_date,))
                     rows = cur.fetchall()
@@ -310,7 +329,7 @@ class TitanV18_LuxuryPanicHunterPro:
             sells = [r for r in rows if r[0] == 'SELL']
             wins = sum(1 for r in sells if float(r[1]) > 0)
             win_rate = (wins / len(sells) * 100) if sells else 0.0
-            with psycopg2.connect(self.db_url) as conn:
+            with self._connect_db() as conn:
                 with conn.cursor() as cur:
                     cur.execute("""INSERT INTO periodic_summary (period_type, total_trades, bot_trades, manual_trades, total_pnl, win_rate) 
                                    VALUES (%s, %s, %s, %s, %s, %s)""", (period_name, total_trades, bot_trades, manual_trades, total_pnl, win_rate))
@@ -322,7 +341,9 @@ class TitanV18_LuxuryPanicHunterPro:
 
     def send_luxury_dashboard(self, dx, db_btc, btc_weekly_volume, thb, coin, mode="REPORT"):
         """แดชบอร์ดหลักที่สวยงามและครบถ้วนสมบูรณ์แบบสูงสุด"""
-        p = dx['p']; rsi_val = dx['r14']; equity = thb + (coin * p)
+        p = dx['p']
+        rsi_val = dx['r14']
+        equity = thb + (coin * p)
         growth = ((equity - self.initial_equity) / self.initial_equity) * 100
         now = self.get_thai_now().strftime('%d/%m/%Y | ⏰ %H:%M:%S')
         last_pnl, today_pnl = self.get_pnl_stats()
@@ -341,7 +362,7 @@ class TitanV18_LuxuryPanicHunterPro:
 
     def record_history(self, side, slot_id, price, units, pnl, status, source):
         try:
-            with psycopg2.connect(self.db_url) as conn:
+            with self._connect_db() as conn:
                 with conn.cursor() as cur:
                     cur.execute("""INSERT INTO trade_history (side, slot_id, price, units, net_pnl_thb, status, source) 
                                    VALUES (%s, %s, %s, %s, %s, %s, %s)""", (side, slot_id, price, units, pnl, status, source))
@@ -356,9 +377,10 @@ class TitanV18_LuxuryPanicHunterPro:
                 try:
                     res_w = self.bt_auth("POST", "/api/v3/market/wallet")
                     real_thb = float(res_w['result'].get('THB', 0)) if (res_w and 'result' in res_w) else 0.0
-                except: real_thb = amt_val
+                except:
+                    real_thb = amt_val
                 safe_buy_amt = min(float(amt_val), real_thb * 0.98)
-                if safe_buy_amt < 500: 
+                if safe_buy_amt < 500:
                     self.is_trading = False
                     return False
                 buy_amt = round(float(safe_buy_amt), 2)
@@ -368,17 +390,17 @@ class TitanV18_LuxuryPanicHunterPro:
                 safe_sell_units = self.floor_precision(amt_val, self.precision)
                 payload = {"sym": self.symbol.lower(), "amt": safe_sell_units, "rat": 0, "typ": "market"}
                 res = self.bt_auth("POST", "/api/v3/market/place-ask", payload)
-            else: 
+            else:
                 self.is_trading = False
                 return False
 
             if res and res.get('error') == 0:
-                time.sleep(5) 
+                time.sleep(5)
                 order_id = str(res['result'].get('id'))
                 info = self.bt_auth("GET", "/api/v3/market/order-info", {"sym": self.symbol.lower(), "id": order_id, "sd": side})
 
                 real_p = price
-                real_u = (amt_val/price) if side == 'buy' else safe_sell_units
+                real_u = (amt_val / price) if side == 'buy' else safe_sell_units
 
                 if info and info.get('error') == 0 and info.get('result'):
                     res_data = info['result']
@@ -410,7 +432,7 @@ class TitanV18_LuxuryPanicHunterPro:
                             real_p = total_value / total_amount
 
                 try:
-                    with psycopg2.connect(self.db_url) as conn:
+                    with self._connect_db() as conn:
                         with conn.cursor() as cur:
                             if side == 'buy':
                                 actual_units = real_u * (1 - self.fee_rate)
@@ -423,7 +445,7 @@ class TitanV18_LuxuryPanicHunterPro:
 
                                 self.record_history('BUY', slot_id, real_p, actual_units, 0.0, 'MATCHED', source)
                                 self._send_trade_receipt(f"BUY ({source})", slot_id, real_p, real_u, None, (real_p * real_u), source)
-                                self.last_buy_ts = time.time() 
+                                self.last_buy_ts = time.time()
 
                             elif side == 'sell':
                                 s = self.slots[slot_id]
@@ -435,7 +457,7 @@ class TitanV18_LuxuryPanicHunterPro:
                                 self._send_trade_receipt(f"SELL ({source})", slot_id, real_p, real_u, net_pnl, cost_basis, source)
                             conn.commit()
                     self._load_state()
-                    self.is_trading = False 
+                    self.is_trading = False
                     return True
                 except Exception as e:
                     print(f"Database ledger sync crash: {e}")
@@ -449,6 +471,13 @@ class TitanV18_LuxuryPanicHunterPro:
             self.is_trading = False
             return False
 
+    def _get_btc_weekly_volume_cached(self):
+        now_ts = time.time()
+        if now_ts - self._last_btc_weekly_ts >= 900 or self._last_btc_weekly_ts == 0.0:
+            self._cached_btc_weekly_vol = self.get_btc_weekly_volume()
+            self._last_btc_weekly_ts = now_ts
+        return self._cached_btc_weekly_vol
+
     def run(self):
         last_h = -1
         last_db_check = time.time() - 20000
@@ -457,20 +486,21 @@ class TitanV18_LuxuryPanicHunterPro:
         while True:
             try:
                 res_w = self.bt_auth("POST", "/api/v3/market/wallet")
-                if not res_w or 'result' not in res_w: 
+                if not res_w or 'result' not in res_w:
+                    print(f"⚠️ Wallet API failed or invalid response: {res_w}")
                     time.sleep(15)
                     continue
                 thb = float(res_w['result'].get('THB', 0))
                 coin = float(res_w['result'].get(self.coin_sym, 0))
                 dx = self.get_indicator(self.symbol)
                 db_btc = self.get_indicator("BTC_THB")
-                btc_weekly_volume = self.get_btc_weekly_volume()
+                btc_weekly_volume = self._get_btc_weekly_volume_cached()
 
                 if dx and db_btc:
                     self.sync_manual_trade(coin, dx['p'])
                     now = self.get_thai_now()
 
-                    if now.hour != last_h: 
+                    if now.hour != last_h:
                         self._purge_specific_buggy_rows()
                         self.send_luxury_dashboard(dx, db_btc, btc_weekly_volume, thb, coin, "HOURLY REPORT")
                         last_h = now.hour
@@ -486,23 +516,26 @@ class TitanV18_LuxuryPanicHunterPro:
 
                     for i, s in self.slots.items():
                         if s['status'] == 'MATCHED':
-                            if s['price'] > 0: profit = ((dx['p'] * (1 - self.fee_rate)) / (s['price'] * (1 + self.fee_rate)) - 1) * 100
-                            else: profit = 0.0
+                            if s['price'] > 0:
+                                profit = ((dx['p'] * (1 - self.fee_rate)) / (s['price'] * (1 + self.fee_rate)) - 1) * 100
+                            else:
+                                profit = 0.0
                             if dx['p'] > s['max_p']:
                                 s['max_p'] = dx['p']
                                 if profit >= self.lock_profit_pct:
                                     new_sl = round(s['max_p'] * (1 - (self.trail_dist / 100)), 4)
                                     if new_sl > s['sl']:
                                         s['sl'] = new_sl
-                                        with psycopg2.connect(self.db_url) as conn:
+                                        with self._connect_db() as conn:
                                             with conn.cursor() as cur:
                                                 cur.execute("UPDATE bot_state_v18 SET max_p=%s, sl=%s WHERE slot_id=%s", (s['max_p'], s['sl'], i))
                                                 conn.commit()
-                            if dx['p'] <= s['sl']: self.execute_trade('sell', i, dx['p'], s['units'], buy_p=s['price'], source=s['source'])
+                            if dx['p'] <= s['sl']:
+                                self.execute_trade('sell', i, dx['p'], s['units'], buy_p=s['price'], source=s['source'])
 
                     matched_count = sum(1 for s in self.slots.values() if s['status'] == 'MATCHED')
 
-                    if matched_count < 2 and dx['r14'] <= self.buy_rsi_14 and dx['r200'] <= self.buy_rsi_200 and dx['r14'] <= self.rsi_buy_max and db_btc['buy_power'] >= 0.10:
+                    if matched_count < 2 and dx['r14'] <= self.buy_rsi_14 and dx['r200'] <= self.buy_rsi_200 and dx['r14'] <= self.rsi_buy_max and db_btc['buy_power'] >= self.btc_buy_power:
                         if time.time() - self.last_buy_ts >= 300:
                             total_equity = thb + (coin * dx['p'])
                             buy_amount = min(int(total_equity * 0.24), int(self.max_capital_limit))
@@ -516,6 +549,8 @@ class TitanV18_LuxuryPanicHunterPro:
 
                                 if target_slot is not None:
                                     self.execute_trade('buy', target_slot, dx['p'], buy_amount, source="BOT")
+                else:
+                    print(f"⚠️ Indicator missing -> {self.symbol}: {bool(dx)}, BTC_THB: {bool(db_btc)}")
 
             except Exception as e:
                 print(f"Main Loop Exception Error: {e}")
@@ -525,15 +560,21 @@ class TitanV18_LuxuryPanicHunterPro:
     def get_indicator(self, symbol):
         try:
             res = requests.get(f"https://api.bitkub.com/tradingview/history?symbol={symbol}&resolution=15&from={int(time.time())-432000}&to={int(time.time())}", timeout=30)
-            if res.status_code != 200: return None
+            if res.status_code != 200:
+                print(f"Indicator HTTP {res.status_code} for {symbol}")
+                return None
             data = res.json()
-            if not data or 'c' not in data: return None
-            c = np.array(data['c'], dtype=float); v = np.array(data['v'], dtype=float)
+            if not data or 'c' not in data:
+                return None
+            c = np.array(data['c'], dtype=float)
+            v = np.array(data['v'], dtype=float)
 
-            if len(c) < 200 or float(c[-1]) <= 0: return None
+            if len(c) < 200 or float(c[-1]) <= 0:
+                return None
 
             def rsi(prices, period=14):
-                if len(prices) < period + 1: return 50.0
+                if len(prices) < period + 1:
+                    return 50.0
                 deltas = np.diff(prices)
                 seed = deltas[:period]
                 up = seed[seed > 0].sum() / period
@@ -546,32 +587,51 @@ class TitanV18_LuxuryPanicHunterPro:
                     down = (down * (period - 1) + downval) / period
                 rs = up / (down + 1e-9)
                 return 100.0 - (100.0 / (1.0 + rs))
+
             def ema(prices, period=200):
                 alpha = 2 / (period + 1)
                 ema_val = np.mean(prices[:period])
-                for p in prices[period:]: ema_val = alpha * p + (1 - alpha) * ema_val
+                for p in prices[period:]:
+                    ema_val = alpha * p + (1 - alpha) * ema_val
                 return ema_val
-            return {"p": float(c[-1]), "r14": float(rsi(c, 14)), "r200": float(rsi(c, 200)), "ema": float(ema(c, 200)), "vol": float(v[-1]), "buy_power": float(np.mean(v[-14:]))}
-        except Exception as e: 
+
+            return {
+                "p": float(c[-1]),
+                "r14": float(rsi(c, 14)),
+                "r200": float(rsi(c, 200)),
+                "ema": float(ema(c, 200)),
+                "vol": float(v[-1]),
+                "buy_power": float(np.mean(v[-14:]))
+            }
+        except Exception as e:
             print(f"Indicator Error: {e}")
             return None
 
     def get_btc_weekly_volume(self):
         try:
             res = requests.get(f"https://api.bitkub.com/tradingview/history?symbol=BTC_THB&resolution=240&from={int(time.time())-604800}&to={int(time.time())}", timeout=30)
-            if res.status_code != 200: 
-                return 7000000.0  
+            if res.status_code != 200:
+                return 7000000.0
             data = res.json()
             if data and 'v' in data and len(data['v']) > 0:
                 return float(sum(data['v']))
             return 7000000.0
-        except Exception as e: 
+        except Exception as e:
             print(f"BTC Volume API Error: {e}")
             return 7000000.0
 
     def notify(self, message):
-        try: requests.post(f"https://api.telegram.org/bot{self.tg_token}/sendMessage", json={'chat_id': self.tg_chat_id, 'text': message, 'parse_mode': 'HTML'}, timeout=10)
-        except: pass
+        try:
+            res = requests.post(
+                f"https://api.telegram.org/bot{self.tg_token}/sendMessage",
+                json={'chat_id': self.tg_chat_id, 'text': message, 'parse_mode': 'HTML'},
+                timeout=10
+            )
+            if res.status_code != 200:
+                print(f"Telegram Notify HTTP {res.status_code}: {res.text}")
+        except Exception as e:
+            print(f"Telegram Notify Error: {e}")
+
 
 if __name__ == "__main__":
     TitanV18_LuxuryPanicHunterPro().run()
