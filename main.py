@@ -25,13 +25,14 @@ class TitanV18_LuxuryPanicHunterPro:
 
         # --- [2] MONEY MANAGEMENT & CONFIG PARAMETERS ---
         self.initial_equity = float(os.getenv("INITIAL_EQUITY", 2200.0))
-        self.buy_rsi_14 = float(os.getenv("BUY_RSI_14", 28.0))
-        self.buy_rsi_200 = float(os.getenv("BUY_RSI_200", 48.0))
-        self.rsi_buy_max = float(os.getenv("RSI_BUY_MAX", 35.0)) 
+        self.buy_rsi_14 = float(os.getenv("BUY_RSI_14", 22.0))
+        self.buy_rsi_200 = float(os.getenv("BUY_RSI_200", 45.0))
+        self.rsi_buy_max = float(os.getenv("RSI_BUY_MAX", 28.0))
+        self.btc_buy_power = float(os.getenv("BTC_BUY_POWER", 0.20))
         self.lock_profit_pct = float(os.getenv("LOCK_PROFIT_PCT", 1.5))
         self.trail_dist = float(os.getenv("TRAILING_DIST", 1.5))
         self.max_capital_limit = float(os.getenv("MAX_CAPITAL_LIMIT", 1000000.0))
-        self.fee_rate = 0.0025 
+        self.fee_rate = float(os.getenv("FEE_RATE", 0.0025))
 
         # ตัวแปรหน่วงเวลาป้องกันการซื้อซ้อน (Cooldown 5 นาที)
         self.last_buy_ts = 0
@@ -542,7 +543,7 @@ class TitanV18_LuxuryPanicHunterPro:
 
                     matched_count = sum(1 for s in self.slots.values() if s['status'] == 'MATCHED')
 
-                    if matched_count < 2 and dx['r14'] <= self.buy_rsi_14 and dx['r200'] <= self.buy_rsi_200 and dx['r14'] <= self.rsi_buy_max and db_btc['buy_power'] >= 0.10:
+                    if matched_count < 2 and dx['r14'] <= self.buy_rsi_14 and dx['r200'] <= self.buy_rsi_200 and dx['r14'] <= self.rsi_buy_max and db_btc['buy_power'] >= self.btc_buy_power:
                         if time.time() - self.last_buy_ts >= 300:
                             total_equity = thb + (coin * dx['p'])
                             buy_amount = min(int(total_equity * 0.24), int(self.max_capital_limit))
