@@ -1,4 +1,3 @@
-
 import os
 import requests
 import time
@@ -19,7 +18,10 @@ class TitanV18_LuxuryPanicHunterPro:
         self.tg_token = str(os.getenv("TELEGRAM_TOKEN", "")).strip()
         self.tg_chat_id = str(os.getenv("TELEGRAM_CHAT_ID", "")).strip()
         self.symbol = str(os.getenv("SYMBOL", "XRP_THB")).strip().upper()
-        self.db_url = str(os.getenv("DATABASE_URL", "")).strip()
+        raw_db_url = str(os.getenv("DATABASE_URL", "")).strip()
+        if raw_db_url.startswith("postgres://"):
+            raw_db_url = raw_db_url.replace("postgres://", "postgresql://", 1)
+        self.db_url = raw_db_url
 
         # --- [2] MONEY MANAGEMENT & CONFIG PARAMETERS ---
         self.initial_equity = float(os.getenv("INITIAL_EQUITY", 2200.0))
@@ -91,9 +93,9 @@ class TitanV18_LuxuryPanicHunterPro:
 
                     conn.commit()
                     if (removed_loops + removed_ghosts) > 0:
-                        print(f"🧹 [Database Purge] Cleaned {removed_loops} loop rows & {removed_ghosts} ghost manual rows.")
+                        print(f"🧹 [Database Purge] Cleaned {removed_loops} loop rows & {removed_ghosts} ghost manual rows.", flush=True)
         except Exception as e:
-            print(f"Database Surgical Clean Error: {e}")
+            print(f"Database Surgical Clean Error: {e}", flush=True)
 
     def _send_trade_receipt(self, action, slot_id, price, units, pnl=None, cost_basis=0, source="BOT"):
         """ฟังก์ชันรายงานสลิปการซื้อขายแบบละเอียดหรูหรา"""
@@ -138,7 +140,7 @@ class TitanV18_LuxuryPanicHunterPro:
                         total_trades INT, bot_trades INT, manual_trades INT, total_pnl FLOAT, win_rate FLOAT)""")
                     conn.commit()
         except Exception as e:
-            print(f"DB Init Error: {e}")
+            print(f"DB Init Error: {e}", flush=True)
 
     def _load_state(self):
         try:
@@ -156,13 +158,26 @@ class TitanV18_LuxuryPanicHunterPro:
                             "sl": r[3], "max_p": r[4], "source": r[6]
                         }
         except Exception as e:
-            print(f"Load State Error: {e}")
+            print(f"Load State Error: {e}", flush=True)
+
+    def get_server_time_ms(self):
+        try:
+            res = requests.get("https://api.bitkub.com/api/v3/servertime", timeout=10)
+            if res.status_code == 200:
+                data = res.json()
+                if isinstance(data, (int, float)):
+                    return str(int(data))
+                if isinstance(data, dict) and "result" in data:
+                    return str(int(data["result"]))
+        except Exception:
+            pass
+        return str(int(time.time() * 1000))
 
     def bt_auth(self, method, path, payload=None, retries=3):
         method = method.upper()
         for i in range(retries):
             try:
-                ts = str(int(time.time() * 1000))
+                ts = self.get_server_time_ms()
                 if method == "GET" and payload:
                     query_string = urllib.parse.urlencode(payload)
                     full_path = f"{path}?{query_string}"
@@ -180,8 +195,40 @@ class TitanV18_LuxuryPanicHunterPro:
                 else: res = requests.request(method, url, headers=headers, data=payload_json, timeout=30)
                 return res.json()
             except Exception as e:
-                print(f"API Connection Retry {i+1}: {e}")
+                print(f"API Connection Retry {i+1}: {e}", flush=True)
                 time.sleep(1)
+        return None
+
+    def get_wallet_balances(self):
+        """ดึงยอดเงินและเหรียญผ่าน Bitkub API V4 (/api/v4/wallet/balances) พร้อมรองรับโครงสร้าง V3 สำรอง"""
+        res_v4 = self.bt_auth("GET", "/api/v4/wallet/balances")
+        if isinstance(res_v4, dict) and str(res_v4.get("code", "")) == "0" and isinstance(res_v4.get("data"), list):
+            balances_map = {}
+            for item in res_v4["data"]:
+                cur_sym = str(item.get("currency", "")).upper()
+                if not cur_sym:
+                    continue
+                avail = float(item.get("available", 0) or 0)
+                reserved = float(item.get("reserved", 0) or 0)
+                total = float(item.get("total", avail + reserved) or (avail + reserved))
+                balances_map[cur_sym] = {"available": avail, "reserved": reserved, "total": total}
+            return {
+                "thb": balances_map.get("THB", {}).get("available", 0.0),
+                "thb_total": balances_map.get("THB", {}).get("total", 0.0),
+                "coin": balances_map.get(self.coin_sym, {}).get("total", 0.0),
+                "by_currency": balances_map
+            }
+
+        res_v3 = self.bt_auth("POST", "/api/v3/market/wallet")
+        if isinstance(res_v3, dict) and "result" in res_v3 and isinstance(res_v3["result"], dict):
+            thb_val = float(res_v3["result"].get("THB", 0) or 0)
+            coin_val = float(res_v3["result"].get(self.coin_sym, 0) or 0)
+            return {
+                "thb": thb_val,
+                "thb_total": thb_val,
+                "coin": coin_val,
+                "by_currency": {}
+            }
         return None
 
     def sync_manual_trade(self, real_coin_balance, current_price):
@@ -198,21 +245,13 @@ class TitanV18_LuxuryPanicHunterPro:
         if db_units > 0 and real_coin_balance < (db_units * 0.95): 
             try:
                 time.sleep(10)  
-                res_b = self.bt_auth("POST", "/api/v3/market/balances")
-                if res_b and 'result' in res_b:
-                    res_data = res_b['result']
-                    confirmed_balance = None
-                    if isinstance(res_data, list):
-                        coin_info = next((item for item in res_data if str(item.get('symbol', '')).upper() == self.coin_sym), None)
-                        if coin_info: confirmed_balance = float(coin_info.get('available', 0)) + float(coin_info.get('reserved', 0))
-                    elif isinstance(res_data, dict):
-                        coin_info = res_data.get(self.coin_sym, {})
-                        confirmed_balance = float(coin_info.get('available', 0)) + float(coin_info.get('reserved', 0)) if isinstance(coin_info, dict) else float(coin_info)
-
+                wallet_check = self.get_wallet_balances()
+                if wallet_check:
+                    confirmed_balance = wallet_check.get("coin")
                     if confirmed_balance is not None and confirmed_balance >= (db_units * 0.95):
                         return
             except Exception as e:
-                print(f"Error during balance double-check: {e}")
+                print(f"Error during balance double-check: {e}", flush=True)
                 return 
 
             total_cost_basis = 0
@@ -262,7 +301,7 @@ class TitanV18_LuxuryPanicHunterPro:
                     self._send_trade_receipt("BUY (MANUAL)", target_slot, current_price, diff_units, None, (current_price * diff_units), "MANUAL")
                     self._load_state()
                 except Exception as e:
-                    print(f"Manual buy registration error: {e}")
+                    print(f"Manual buy registration error: {e}", flush=True)
 
     def check_database_integrity(self):
         """รายงานตรวจสอบความสมบูรณ์และโครงสร้างฐานข้อมูลป้องกันข้อมูลเสียหายค้างคา"""
@@ -319,7 +358,7 @@ class TitanV18_LuxuryPanicHunterPro:
             msg = f"📊 <b>TITAN PERIODIC SUMMARY: {period_name}</b>\n---------------------------------\n🔄 Total Trades Processed: {total_trades} ไม้\n🤖 Bot Executed: {bot_trades} | 👤 Manual Executed: {manual_trades}\n💰 Realized Net PnL: <b>{total_pnl:+,.2f} THB</b>\n🎯 Realized Win Rate: <b>{win_rate:.2f}%</b>\n---------------------------------\n📈 <i>Data securely archived for future bot optimizations.</i>"
             self.notify(msg)
         except Exception as e:
-            print(f"Periodic report error: {e}")
+            print(f"Periodic report error: {e}", flush=True)
 
     def send_luxury_dashboard(self, dx, db_btc, btc_weekly_volume, thb, coin, mode="REPORT"):
         """แดชบอร์ดหลักที่สวยงามและครบถ้วนสมบูรณ์แบบสูงสุด"""
@@ -348,15 +387,15 @@ class TitanV18_LuxuryPanicHunterPro:
                                    VALUES (%s, %s, %s, %s, %s, %s, %s)""", (side, slot_id, price, units, pnl, status, source))
                     conn.commit()
         except Exception as e:
-            print(f"History logging failed: {e}")
+            print(f"History logging failed: {e}", flush=True)
 
     def execute_trade(self, side, slot_id, price, amt_val, buy_p=0, source="BOT"):
         self.is_trading = True
         try:
             if side == "buy":
                 try:
-                    res_w = self.bt_auth("POST", "/api/v3/market/wallet")
-                    real_thb = float(res_w['result'].get('THB', 0)) if (res_w and 'result' in res_w) else 0.0
+                    w_info = self.get_wallet_balances()
+                    real_thb = float(w_info.get("thb", 0.0)) if w_info else 0.0
                 except: real_thb = amt_val
                 safe_buy_amt = min(float(amt_val), real_thb * 0.98)
                 if safe_buy_amt < 500: 
@@ -439,14 +478,14 @@ class TitanV18_LuxuryPanicHunterPro:
                     self.is_trading = False 
                     return True
                 except Exception as e:
-                    print(f"Database ledger sync crash: {e}")
+                    print(f"Database ledger sync crash: {e}", flush=True)
                     self.is_trading = False
                     return False
             else:
                 self.is_trading = False
                 return False
         except Exception as e:
-            print(f"Execute Trade Exception Error: {e}")
+            print(f"Execute Trade Exception Error: {e}", flush=True)
             self.is_trading = False
             return False
 
@@ -457,12 +496,12 @@ class TitanV18_LuxuryPanicHunterPro:
         last_month_check = time.time()
         while True:
             try:
-                res_w = self.bt_auth("POST", "/api/v3/market/wallet")
-                if not res_w or 'result' not in res_w: 
+                w_info = self.get_wallet_balances()
+                if not w_info: 
                     time.sleep(15)
                     continue
-                thb = float(res_w['result'].get('THB', 0))
-                coin = float(res_w['result'].get(self.coin_sym, 0))
+                thb = float(w_info.get("thb", 0.0))
+                coin = float(w_info.get("coin", 0.0))
                 dx = self.get_indicator(self.symbol)
                 db_btc = self.get_indicator("BTC_THB")
                 btc_weekly_volume = self.get_btc_weekly_volume()
@@ -519,7 +558,7 @@ class TitanV18_LuxuryPanicHunterPro:
                                     self.execute_trade('buy', target_slot, dx['p'], buy_amount, source="BOT")
 
             except Exception as e:
-                print(f"Main Loop Exception Error: {e}")
+                print(f"Main Loop Exception Error: {e}", flush=True)
                 time.sleep(15)
             time.sleep(25)
 
@@ -554,7 +593,7 @@ class TitanV18_LuxuryPanicHunterPro:
                 return ema_val
             return {"p": float(c[-1]), "r14": float(rsi(c, 14)), "r200": float(rsi(c, 200)), "ema": float(ema(c, 200)), "vol": float(v[-1]), "buy_power": float(np.mean(v[-14:]))}
         except Exception as e: 
-            print(f"Indicator Error: {e}")
+            print(f"Indicator Error: {e}", flush=True)
             return None
 
     def get_btc_weekly_volume(self):
@@ -567,7 +606,7 @@ class TitanV18_LuxuryPanicHunterPro:
                 return float(sum(data['v']))
             return 7000000.0
         except Exception as e: 
-            print(f"BTC Volume API Error: {e}")
+            print(f"BTC Volume API Error: {e}", flush=True)
             return 7000000.0
 
     def notify(self, message):
